@@ -71,6 +71,9 @@ import java.util.Date
 /** 内容宽到这个值才在左边排分类目录（和 main 的 RAIL_MIN 一致）。 */
 private const val RAIL_MIN = 700f
 
+// modify
+private const val DEBUG_DEFAULT_PHONE = "D8:EF:42:C4:86:19"
+
 /** 设置页「去授权」拉起系统 VPN 授权框用的请求码；和开始连接时用的那个分开，免得回来时误当成「开始连接」。 */
 internal const val REQ_VPN_FROM_SETTINGS = 1005
 
@@ -874,7 +877,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         // 手动填写。
         val input = EditText(context).apply {
             hint = context.getString(R.string.settings_bt_manual_label)
-            setText(savedManual ?: "")
+            // setText(savedManual ?: "") // modify
+			setText(DEBUG_DEFAULT_PHONE)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             filters = arrayOf(InputFilter.LengthFilter(17))
             setSingleLine(true)
