@@ -47,3 +47,5 @@ openhc-identity-*.json
 
 # 本地并行开发用的 worktree（main 分支在这里检出一份）
 .worktrees/
+
+OpenHC-chery-main.code-workspace
