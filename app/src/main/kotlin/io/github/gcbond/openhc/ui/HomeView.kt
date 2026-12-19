@@ -1133,7 +1133,8 @@ internal class HomeView(context: Context) : ScrollView(context) {
                 val qrPx = minOf(available, context.dp(QrPinLayout.MAX_QR)).coerceAtLeast(context.dp(QrPinLayout.FLOOR_QR))
                 inner.addView(
                     ImageView(context).apply {
-                        setImageBitmap(QrCodes.bitmap(qr, qrPx))
+                        // 和普通无线页一样按「尺寸+内容」缓存：中转端状态每次刷新都会重画，不要每次重算二维码。
+                        setImageBitmap(qrBitmap(qr, qrPx))
                         scaleType = ImageView.ScaleType.FIT_CENTER
                     },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {

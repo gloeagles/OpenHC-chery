@@ -229,6 +229,28 @@ class WirelessPlatformExecutorTest {
     }
 
     @Test
+    fun listenerCancelledBeforeOpenedAndDataSizesAreLogged() {
+        val h = Harness()
+        h.executor.execute(listen(5, 6, WirelessChannel.BLUETOOTH_AUTH, authUuid, needChannel = true))
+        val ep = h.endpoints.single()
+        assertTrue(h.logs.any { "开始开监听" in it && "要拿通道号直接回给手机" in it }, h.logs.toString())
+
+        // 监听还没报「已开」就被会话收尾关掉：补一行「还没开好就被关了」，排查手机等通道号等到超时时用。
+        h.executor.execute(WirelessAction.RfcommClose(5))
+        assertTrue(h.logs.any { "监听还没开好就被关了" in it }, h.logs.toString())
+
+        // 收到数据时把字节数记下来（不分内容；蓝牙控制通道上只有协议帧）。
+        h.executor.execute(listen(7, 8, WirelessChannel.BLUETOOTH_CONTROL, controlUuid, needChannel = false))
+        val control = h.endpoints.last()
+        control.events.onListening(9)
+        control.events.onAccepted("02:66:77:88:99:AA")
+        control.events.onData("hello".toByteArray())
+        assertTrue(h.logs.any { "蓝牙控制通道：收到 5 字节" in it }, h.logs.toString())
+        assertTrue(h.logs.any { "监听已开" in it && "等了" in it }, h.logs.toString())
+        assertTrue(h.logs.none { "02:66:77:88:99:AA" in it }, "日志里地址要打码")
+    }
+
+    @Test
     fun closingTheListenerKeepsTheConnectionAndLateEventsAreDropped() {
         val h = Harness()
         h.executor.execute(listen(1, 2, WirelessChannel.BLUETOOTH_CONTROL, controlUuid, needChannel = false))

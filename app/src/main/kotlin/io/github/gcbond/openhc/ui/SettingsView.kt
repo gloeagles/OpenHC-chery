@@ -1473,6 +1473,19 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     }
 
     /**
+     * 宿主页面已经销毁或脱离窗口：后台任务的结果回来时不要再弹窗/操作界面，
+     * 否则会对着已销毁的 Activity 弹 ProgressDialog/AlertDialog（BadTokenException、窗口泄漏）。
+     */
+    private fun pageGone(): Boolean {
+        val activity = context as? Activity
+        if (activity != null) {
+            if (activity.isFinishing) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed) return true
+        }
+        return windowToken == null
+    }
+
+    /**
      * 蓝牙诊断：把车机蓝牙的开关、地址来源、已配对设备、系统属性、RFCOMM 监听能力一次查个遍，
      * 每行结果同时写进诊断日志（标签 OpenHC-BtDiag），车主导出日志即可离线判断无线卡在哪。
      * 打开蓝牙最多等 6 秒、监听自检还要几秒，放后台线程；期间显示进度框。
@@ -1493,7 +1506,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
                 listOf(message)
             }
             handler.post {
-                progress.dismiss()
+                try { progress.dismiss() } catch (_: RuntimeException) {}
+                if (pageGone()) return@post
                 android.app.AlertDialog.Builder(context)
                     .setTitle(R.string.settings_bluetooth_test)
                     .setMessage(lines.joinToString("\n"))
@@ -1523,7 +1537,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
                 listOf(message)
             }
             handler.post {
-                progress.dismiss()
+                try { progress.dismiss() } catch (_: RuntimeException) {}
+                if (pageGone()) return@post
                 android.app.AlertDialog.Builder(context)
                     .setTitle(R.string.settings_device_info)
                     .setMessage(lines.joinToString("\n"))

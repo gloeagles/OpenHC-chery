@@ -71,6 +71,7 @@ internal val RECONNECT_UUID: java.util.UUID = java.util.UUID.fromString("0000fe3
 
 internal class FakeBluetoothNearby(private val calls: MutableList<String>) : BluetoothNearbyLayer {
     override var nextTickAtMillis: Long? = null
+    override var progress: String = ""
     var capability: WifiCapability = WirelessSynthetic.capability()
     var uuid: UUID = NearbySession.DEFAULT_SUBCHANNEL_UUID
     var lastFrequency = 0

@@ -595,6 +595,10 @@ internal class PillSwitchView(context: Context) : View(context) {
 
     private var listener: ((Boolean) -> Unit)? = null
 
+    /** 复用画笔和矩形：开关很常重画，别在 onDraw 里每次 new。 */
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val box = android.graphics.RectF()
+
     init {
         isClickable = true
         isFocusable = true
@@ -616,12 +620,13 @@ internal class PillSwitchView(context: Context) : View(context) {
         val h = height.toFloat()
         val w = width.toFloat()
         val r = h / 2f
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
         // 只有 RectF 版 drawRoundRect 是 API 1 就有的；float 版（和 Path.addRoundRect）要 API 21，
         // 安卓 4.1 上会 NoSuchMethodError。
         if (isChecked) {
+            paint.style = android.graphics.Paint.Style.FILL
             paint.color = Palette.On
-            canvas.drawRoundRect(rectF(0f, 0f, w, h), r, r, paint)
+            box.set(0f, 0f, w, h)
+            canvas.drawRoundRect(box, r, r, paint)
             paint.color = Color.WHITE
             canvas.drawCircle(w - r, r, r - context.dp(3f), paint)
         } else {
@@ -629,17 +634,14 @@ internal class PillSwitchView(context: Context) : View(context) {
             paint.strokeWidth = context.dp(1.5f).toFloat()
             paint.color = Palette.SwitchOff
             val inset = paint.strokeWidth / 2f
-            canvas.drawRoundRect(rectF(inset, inset, w - inset, h - inset), r, r, paint)
+            box.set(inset, inset, w - inset, h - inset)
+            canvas.drawRoundRect(box, r, r, paint)
             paint.style = android.graphics.Paint.Style.FILL
             paint.color = Palette.SwitchOff
             canvas.drawCircle(r, r, r - context.dp(4f), paint)
         }
     }
 }
-
-/** 复用一个 RectF 画圆角矩形（drawRoundRect 的 RectF 重载是 API 1 就有）。 */
-private fun rectF(l: Float, t: Float, r: Float, b: Float): android.graphics.RectF =
-    android.graphics.RectF(l, t, r, b)
 
 /**
  * 分段选择（一排互斥选项）。

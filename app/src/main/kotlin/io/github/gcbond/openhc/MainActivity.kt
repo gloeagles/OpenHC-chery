@@ -147,6 +147,10 @@ class MainActivity : Activity() {
     private var projectionFrame: FrameLayout? = null
     private var projectionOverlay: TextView? = null
 
+    /** 中转端要求「重启连接」时延后 700ms 执行的任务：界面销毁时要撤掉，不能在已销毁的 Activity 上再操作无线连接/界面。 */
+    private var relayRestartTask: Runnable? = null
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     /** 同一轮事件里的多次状态变化只重画一次（见 [scheduleRender]）。 */
     private var renderPosted = false
     private val renderRunnable = Runnable {
@@ -267,10 +271,16 @@ class MainActivity : Activity() {
         )
     }
 
+    /** Activity 已经销毁/正在收尾：后台线程回到主线程后据此直接放弃更新界面。 */
+    private fun activityGone(): Boolean =
+        isFinishing || (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)
+
     override fun onDestroy() {
         logLifecycle("onDestroy")
         job?.cancel()
         root.removeCallbacks(renderRunnable)
+        relayRestartTask?.let { uiHandler.removeCallbacks(it) }
+        relayRestartTask = null
         try { unregisterReceiver(relayPausedReceiver) } catch (_: IllegalArgumentException) {}
         try { unregisterReceiver(usbStateReceiver) } catch (_: IllegalArgumentException) {}
         projectionView?.attachDecoder(null)
@@ -511,13 +521,19 @@ class MainActivity : Activity() {
                         // 接收端从桌面回来：重启一次连接，让手机重新推流（暂停后无法由车机侧恢复画面）。
                         // 已配对过手机就快速回连（不用再扫码）；没有目标才走扫码流程。
                         wireless.stop()
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            if (io.github.gcbond.openhc.settings.WirelessPreferences(this).lastPhone != null) {
-                                quickConnect()
-                            } else {
-                                wirelessStart.start()
+                        relayRestartTask?.let { uiHandler.removeCallbacks(it) }
+                        val task = Runnable {
+                            relayRestartTask = null
+                            if (!activityGone()) {
+                                if (io.github.gcbond.openhc.settings.WirelessPreferences(this).lastPhone != null) {
+                                    quickConnect()
+                                } else {
+                                    wirelessStart.start()
+                                }
                             }
-                        }, 700)
+                        }
+                        relayRestartTask = task
+                        uiHandler.postDelayed(task, 700)
                     }
                     io.github.gcbond.openhc.relay.RelayProtocol.CTRL_STOP -> runOnUiThread { wireless.stop() }
                 }
@@ -640,7 +656,13 @@ class MainActivity : Activity() {
         renderCurrent()
         Thread({
             val list = try { io.github.gcbond.openhc.relay.RelayDiscovery.scan() } catch (_: Exception) { emptyList() }
-            runOnUiThread { relayReceivers = list; relayScanning = false; renderCurrent() }
+            runOnUiThread {
+                relayScanning = false
+                if (!activityGone()) {
+                    relayReceivers = list
+                    renderCurrent()
+                }
+            }
         }, "RelayScan").start()
     }
 
@@ -808,7 +830,7 @@ class MainActivity : Activity() {
                             found = DeviceInfo.bluetoothAddressCandidates(this)
                         }
                     }
-                    runOnUiThread { done(found) }
+                    runOnUiThread { if (!activityGone()) done(found) }
                 }, "openhc-bt-read").start()
             },
             // 设置页「让车机连这台手机」：先回首页（连接码、进度都在首页显示），再让车机主动拨这台手机。

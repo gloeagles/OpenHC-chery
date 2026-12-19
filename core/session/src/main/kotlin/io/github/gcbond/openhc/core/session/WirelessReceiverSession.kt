@@ -460,6 +460,7 @@ class WirelessReceiverSession internal constructor(
         if (ep.listener || ep.state != State.OPEN) return@session
         when (ep) {
             control -> {
+                if (!phoneOnWifi) controlProgressNote("蓝牙控制通道被手机关闭", out)
                 close(ep, out)
                 when {
                     phoneOnWifi -> diag(SessionLayer.SESSION, "蓝牙控制通道被手机关闭（WiFi 已接上，会话继续）", out)
@@ -497,6 +498,7 @@ class WirelessReceiverSession internal constructor(
         }
         if (ep.state == State.CLOSED) return@session
         val settled = (ep === control && phoneOnWifi) || (ep === authConn && authSucceeded)
+        if (ep === control && !settled && ep.state == State.OPEN) controlProgressNote("蓝牙控制通道出错（$message）", out)
         when {
             // 扫码等待时顺带拨的那条没拨通：不影响扫码，接着等。
             ep === dialEndpoint -> {
@@ -1217,6 +1219,17 @@ class WirelessReceiverSession internal constructor(
 
     private fun diag(layer: SessionLayer, message: String, out: Out) {
         out.common(SessionEvent.Diagnostic(layer, message))
+    }
+
+    /**
+     * 蓝牙控制通道出错或被动关闭时，把掌握到的握手收发明细补一行 NEARBY 诊断落盘。
+     *
+     * 为什么要有它：实车（安卓 4.4 车机）上出现过「手机连上后约 0.7 秒就被 reset」，光看「读失败」分不清
+     * 手机是没发数据、只发了半帧、还是发了但没走完握手；这里一并记下收发字节/帧数和还缺的握手要素。
+     */
+    private fun controlProgressNote(what: String, out: Out) {
+        val progress = nearby?.progress.orEmpty()
+        if (progress.isNotEmpty()) diag(SessionLayer.NEARBY, "$what：$progress", out)
     }
 
     private fun wipeKey() {

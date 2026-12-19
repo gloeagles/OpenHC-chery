@@ -152,10 +152,11 @@ object DiagnosticLog {
                 writer.flush()
             }
         } catch (e: RuntimeException) {
-            closeWriter()
+            // 持锁关：否则可能把另一个线程刚在锁内 writerFor() 开好的流关掉，或者两边同时 close 同一个流。
+            synchronized(lock) { closeWriter() }
             Log.w(TAG, "写诊断日志失败：${e.javaClass.simpleName}")
         } catch (e: IOException) {
-            closeWriter()
+            synchronized(lock) { closeWriter() }
             Log.w(TAG, "写诊断日志失败：${e.javaClass.simpleName}")
         }
     }

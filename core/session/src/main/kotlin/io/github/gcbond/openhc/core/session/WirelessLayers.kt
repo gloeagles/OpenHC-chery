@@ -64,6 +64,13 @@ internal sealed class BluetoothOutput {
 
 internal interface BluetoothNearbyLayer {
     val nextTickAtMillis: Long?
+
+    /**
+     * 当前握手进度的一句话说明（诊断用）：收发字节/帧数、还缺哪项握手要素、有没有没拼成帧的残字节。
+     * 控制通道出错或被手机关闭时由编排器补进 NEARBY 诊断；拿不到时为空。
+     */
+    val progress: String get() = ""
+
     fun start(nowMillis: Long): List<BluetoothOutput>
     fun feed(data: ByteArray, offset: Int, length: Int): List<BluetoothOutput>
     fun onTick(nowMillis: Long): List<BluetoothOutput>
@@ -130,6 +137,8 @@ internal class WifiPhaseLayers(
 /** 把蓝牙控制通道上 nearby 层的动作和事件转成 [BluetoothOutput]。 */
 internal class BluetoothNearbyAdapter(private val session: NearbySession) : BluetoothNearbyLayer {
     override val nextTickAtMillis: Long? get() = session.nextTickAtMillis
+
+    override val progress: String get() = session.handshakeProgress
 
     override fun start(nowMillis: Long) = convert(session.start(nowMillis))
 

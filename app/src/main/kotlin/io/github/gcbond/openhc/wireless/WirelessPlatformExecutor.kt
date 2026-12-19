@@ -86,6 +86,20 @@ internal class WirelessPlatformExecutor(
     private val listeners = HashMap<Int, RfcommEndpoint>()
     private val connections = HashMap<Int, RfcommEndpoint>()
 
+    /**
+     * 开监听的诊断信息（会话给的监听 id → 信息）：什么时候开始开、有没有报「监听已开」。
+     * 手机在控制通道上请车机开认证子通道后，如果第二条监听迟迟开不好、会话就被手机 reset 收尾了，
+     * 收尾会把还在开的监听关掉（平台层的失败回调也随监听被关而丢掉），靠这里补一行「还没开好就被关了」。
+     */
+    private class ListenerInfo(val label: String, val startedAtMillis: Long, val acceptId: Int) {
+        var reported = false
+    }
+
+    private val listenerInfo = HashMap<Int, ListenerInfo>()
+
+    /** 蓝牙连接/监听 id → 日志里的名字（记收发了多少字节用）。 */
+    private val labels = HashMap<Int, String>()
+
     /** 开着的热点：会话给的 id → 平台的热点。 */
     private val hotspots = HashMap<Int, LocalHotspotHandle>()
     private var closed = false
@@ -150,6 +164,8 @@ internal class WirelessPlatformExecutor(
             listeners.clear()
             connections.clear()
             hotspots.clear()
+            listenerInfo.clear()
+            labels.clear()
         }
         if (endpoints.isNotEmpty() || handles.isNotEmpty()) log("兜底关闭：${endpoints.size} 个蓝牙监听或连接、${handles.size} 个热点")
         for (e in endpoints) {
@@ -166,7 +182,14 @@ internal class WirelessPlatformExecutor(
         val events = object : RfcommEvents {
             override fun onListening(channel: Int) = ifListening(action.id) {
                 val port = if (channel in RFCOMM_CHANNELS) channel else 0
-                log("$label：监听已开（UUID ${action.uuid}，通道号 ${if (port == 0) "读不到" else port}）")
+                val waited = synchronized(lock) {
+                    listenerInfo[action.id]?.let {
+                        it.reported = true
+                        clockMillis() - it.startedAtMillis
+                    }
+                }
+                log("$label：监听已开（UUID ${action.uuid}，通道号 ${if (port == 0) "读不到" else port}" +
+                    (waited?.let { "，等了 $it ms" } ?: "") + "）")
                 if (port == 0 && action.needChannelNumber) log("$label：拿不到通道号，手机连不上这个子通道，会话会结束")
                 results.onListening(action.id, port)
             }
@@ -181,7 +204,10 @@ internal class WirelessPlatformExecutor(
                 results.onAccepted(action.acceptId, remoteAddress)
             }
 
-            override fun onData(data: ByteArray) = ifConnected(action.acceptId) { results.onData(action.acceptId, data) }
+            override fun onData(data: ByteArray) = ifConnected(action.acceptId) {
+                log("$label：收到 ${data.size} 字节")
+                results.onData(action.acceptId, data)
+            }
 
             override fun onClosed() = ifConnected(action.acceptId) {
                 log("$label：手机关闭了连接")
@@ -195,10 +221,14 @@ internal class WirelessPlatformExecutor(
         }
         val name = if (action.channel == WirelessChannel.BLUETOOTH_CONTROL) CONTROL_SERVICE_NAME else AUTH_SERVICE_NAME
         val endpoint = openRfcomm(name, action.uuid, events)
+        val startedAt = clockMillis()
         synchronized(lock) {
             if (!closed) {
                 listeners[action.id] = endpoint
                 connections[action.acceptId] = endpoint
+                listenerInfo[action.id] = ListenerInfo(label, startedAt, action.acceptId)
+                labels[action.id] = label
+                labels[action.acceptId] = label
             }
         }
         if (isClosed()) {
@@ -206,6 +236,7 @@ internal class WirelessPlatformExecutor(
             endpoint.closeConnection()
             return
         }
+        log("$label：开始开监听（UUID ${action.uuid}${if (action.needChannelNumber) "，要拿通道号直接回给手机" else ""}）")
         endpoint.start()
     }
 
@@ -224,7 +255,10 @@ internal class WirelessPlatformExecutor(
                 results.onIoError(action.id, message)
             }
 
-            override fun onData(data: ByteArray) = ifConnected(action.id) { results.onData(action.id, data) }
+            override fun onData(data: ByteArray) = ifConnected(action.id) {
+                log("$label：收到 ${data.size} 字节")
+                results.onData(action.id, data)
+            }
 
             override fun onClosed() = ifConnected(action.id) {
                 log("$label：手机关闭了连接")
@@ -240,7 +274,10 @@ internal class WirelessPlatformExecutor(
         }
         val endpoint = dialRfcomm(action.address, action.uuid, action.rfcommChannel, action.secure, events)
         synchronized(lock) {
-            if (!closed) connections[action.id] = endpoint
+            if (!closed) {
+                connections[action.id] = endpoint
+                labels[action.id] = label
+            }
         }
         if (isClosed()) {
             endpoint.closeConnection()
@@ -256,6 +293,7 @@ internal class WirelessPlatformExecutor(
             return
         }
         // 写在平台层的线程上异步做：复制一份，不依赖会话之后怎么用这个数组。
+        synchronized(lock) { labels[action.id] }?.let { log("$it：发出 ${action.bytes.size} 字节") }
         endpoint.write(action.bytes.copyOf())
     }
 
@@ -263,10 +301,22 @@ internal class WirelessPlatformExecutor(
     private fun closeRfcomm(id: Int) {
         val listener: RfcommEndpoint?
         val connection: RfcommEndpoint?
+        var unfinished: ListenerInfo? = null
+        var waited = 0L
         synchronized(lock) {
             listener = listeners.remove(id)
             connection = connections.remove(id)
+            val info = listenerInfo.remove(id)
+            labels.remove(id)
+            if (info != null) {
+                labels.remove(info.acceptId)
+                if (listener != null && !info.reported) {
+                    unfinished = info
+                    waited = clockMillis() - info.startedAtMillis
+                }
+            }
         }
+        unfinished?.let { log("${it.label}：监听还没开好就被关了（已等 $waited ms；开监听被取消，手机拿不到通道号）") }
         listener?.closeListener()
         connection?.closeConnection()
     }
@@ -336,6 +386,9 @@ internal class WirelessPlatformExecutor(
     }
 
     // ---------------------------------------------------------------- 工具
+
+    /** 单调时钟毫秒（只用来算「开监听等了多久」；不用 SystemClock，执行器单测跑在 JVM 上）。 */
+    private fun clockMillis(): Long = System.nanoTime() / 1_000_000L
 
     private inline fun ifListening(id: Int, block: () -> Unit) {
         if (synchronized(lock) { listeners.containsKey(id) }) block()

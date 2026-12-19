@@ -481,11 +481,14 @@ class WirelessController(
         // 手填的优先（车主照着「关于本机」填的一定是真的），系统读到的只在没填时兜底。两者不一致时记一笔：
         // 说明系统里读到的那个值是错的，排查时有用。
         if (bluetooth.source == BluetoothSource.MANUAL && systemAddress != null && systemAddress != address) {
-            AppLog.i(TAG, "手填的蓝牙地址和系统里读到的不一致，按手填的来（系统读到的是 $systemAddress）")
+            DiagnosticLog.log(
+                TAG,
+                "手填的蓝牙地址和系统里读到的不一致，按手填的来（手填 ${MacText.mask(address)}，系统读到 ${MacText.mask(systemAddress)}）",
+            )
         }
         val addressMismatch = bluetooth.source == BluetoothSource.MANUAL && BluetoothAddressPolicy.isLocallyAdministered(address)
         if (addressMismatch) {
-            AppLog.w(TAG, "用的是手填的蓝牙地址；它像是编出来的地址，不是车机真实地址时扫码后不会有反应")
+            DiagnosticLog.log(TAG, "用的是手填的蓝牙地址 ${MacText.mask(address)}；它像是编出来的地址，不是车机真实地址时扫码后不会有反应")
         }
         val wifi = WifiStatus.read(app)
         val missing = WirelessPermissions.missing(Build.VERSION.SDK_INT) { granted(it) }
@@ -580,7 +583,9 @@ class WirelessController(
         DiagnosticLog.log(
             TAG,
             "第 ${current.id} 次无线连接（${when (kind) { Kind.RECONNECT -> "车机主动回连"; Kind.MANUAL -> "用户开始" }}）：" +
-                "蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
+                "蓝牙地址 ${MacText.mask(address)}（来源 ${bluetooth.source}" +
+                (if (systemAddress != null && systemAddress != address) "，系统读到 ${MacText.mask(systemAddress)}" else "") +
+                "），deviceId ${config.deviceId.take(4)}…，" +
                 "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}，系统 ${Build.VERSION.SDK_INT}，$wifi，" +
                 "已配对手机 ${trustStore.peerCount} 台，声音 ${audio ?: "关"}，" +
                 "手机加入的网络 ${when {
@@ -833,9 +838,7 @@ class WirelessController(
             AppLog.i(TAG, "手机蓝牙连着车机：$it（${MacText.mask(address)}）")
         }
     } catch (e: Exception) {
-        AppLog.i(TAG, "查不到手机蓝牙连没连着（${e.javaClass.simpleName}）")
-        null
-    } catch (e: RuntimeException) {
+        // SecurityException、反射的 InvocationTargetException 等都在这；不用再单列 RuntimeException。
         AppLog.i(TAG, "查不到手机蓝牙连没连着（${e.javaClass.simpleName}）")
         null
     }
@@ -1017,7 +1020,9 @@ class WirelessController(
             useDirect = directGroup,
             results = results,
             onEvent = { event -> onWirelessEvent(this, event) },
-            log = { AppLog.i(TAG, "[$id] $it") },
+            // 执行器的日志（开监听、监听已开/还没开好就被关、收到/发出多少字节、手机连上了、读失败）一起落盘：
+            // 车机读不到 logcat，排查现场只能靠诊断文件。
+            log = { DiagnosticLog.log(TAG, "[$id] $it") },
         )
         val bridge: WirelessRunnerBridge = WirelessRunnerBridge(session, startAction()) {
             output -> executor.execute(output)
@@ -1111,7 +1116,9 @@ class WirelessController(
             // 仍旧只进 logcat。
             // 例外是 NEARBY 层（蓝牙控制通道）：安卓 4.4 车机上出现过「连得上、握手一个字节不回」，
             // 这一层的收发明细是唯一能分清原因的现场，量也不大（一条连接几行），一起落盘。
-            if (event.layer == SessionLayer.DMSDP || event.layer == SessionLayer.NEARBY ||
+            // SESSION 层也一样：量很小（一次连接几行），记的是车机这边做了什么决定
+            // （手机先连上来停掉拨号、拒绝子通道请求、认证子通道时手机拒绝/重问等），排查蓝牙连不上离不开它。
+            if (event.layer == SessionLayer.DMSDP || event.layer == SessionLayer.NEARBY || event.layer == SessionLayer.SESSION ||
                 (event.layer == SessionLayer.HISIGHT && current.hisightDiags++ < MAX_HISIGHT_DIAGS)
             ) {
                 DiagnosticLog.log(TAG, "[${current.id}] $event")

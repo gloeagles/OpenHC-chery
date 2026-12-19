@@ -614,6 +614,33 @@ class WirelessReceiverSessionTest {
     }
 
     @Test
+    fun bluetoothControlErrorAndCloseNoteHandshakeProgress() {
+        val progress = "收到 33 字节 / 0 帧，发出 1 帧，握手还缺 版本、摘要、加密，另有 33 字节还没拼成帧"
+        fun notes(d: Driver) = d.outputs.filterIsInstance<WirelessOutput.Common>()
+            .mapNotNull { it.output as? SessionEvent.Diagnostic }
+            .filter { it.layer == SessionLayer.NEARBY }
+            .map { it.message }
+
+        // 控制通道出错：失败前补一行 NEARBY 诊断，记下手机到断为止发收了多少（诊断文件里只有这一层会落盘）。
+        val error = Driver()
+        error.start()
+        error.connectBluetooth()
+        error.layers.bluetooth.progress = progress
+        error.btError(WirelessChannel.BLUETOOTH_CONTROL)
+        assertTrue(notes(error).any { it == "蓝牙控制通道出错（测试错误）：$progress" }, notes(error).toString())
+        assertIs<WirelessEndReason.Failed>(error.ended())
+
+        // 手机正常关闭控制连接：同样补一行。
+        val closed = Driver()
+        closed.start()
+        closed.connectBluetooth()
+        closed.layers.bluetooth.progress = progress
+        closed.btClosed(WirelessChannel.BLUETOOTH_CONTROL)
+        assertTrue(notes(closed).any { it == "蓝牙控制通道被手机关闭：$progress" }, notes(closed).toString())
+        assertIs<WirelessEndReason.Failed>(closed.ended())
+    }
+
+    @Test
     fun bluetoothHandshakeTimeout() {
         val d = Driver()
         d.start()
