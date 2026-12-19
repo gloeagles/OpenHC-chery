@@ -152,6 +152,9 @@ class WirelessReceiverSession internal constructor(
     /** 主动回连：不加密链路上握手没成之后，已经改用加密链路重连过一次了（只试一次）。 */
     private var secureRetried = false
 
+    /** 当前这条蓝牙控制通道连接是否走了加密链路（用于日志和后续扫描策略）。 */
+    private var controlConnectSecure = false
+
     /** 主动回连：已经试过的 RFCOMM 通道号（按顺序，诊断用）。 */
     private val triedChannels = ArrayList<Int>()
 
@@ -256,18 +259,22 @@ class WirelessReceiverSession internal constructor(
         val address = BluetoothAddress.format(BluetoothAddress.parse(phoneAddress))
         started = true
         reconnect = ReconnectTarget(address, phoneName.toByteArray(Charsets.UTF_8))
+        val validRemembered = rememberedChannel?.takeIf {
+            it in CHANNEL_TRY_TO..CHANNEL_TRY_FROM && it !in SKIPPED_CHANNELS
+        }
         // 上次试出来的通道号：直接先按它连，省掉从 30 往下试的二十来秒。
-        fillChannelQueue(rememberedChannel)
+        fillChannelQueue(validRemembered)
         // 有记住的通道号，说明这台车机按 SDP 连是坏的（能记住的前提就是按通道号连成功过），
         // 那就别先白试一次 SDP（实测要 0.9 秒才失败），直接按这个通道号连。
         // 没记住（第一次回连）就照旧先按 SDP 连，失败了再逐个通道试。
-        val first = if (rememberedChannel != null && rememberedChannel in CHANNEL_TRY_TO..CHANNEL_TRY_FROM) {
+        val first = if (validRemembered != null) {
             channelQueue.removeFirstOrNull()?.also { triedChannels.add(it) }
         } else {
             null
         }
         return session(nowMillis) { out ->
             controlChannel = first
+            controlConnectSecure = first != null
             // 记下开局用的那个号：后面它被证明不对时要发 RememberedChannelStale 让调用方清掉。
             this.rememberedChannel = first
             val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
@@ -283,19 +290,24 @@ class WirelessReceiverSession internal constructor(
     /**
      * 填好「按 SDP 连不通时逐个试」的通道号顺序。
      *
-     * 通道号是手机端 App 启动时向系统申请的，落在 1～30 里。RFCOMM 的通道分配是从高位往低位的
-     * （实测同一台手机上蓝牙控制服务在通道 6，HFP 之类系统服务在通道 2 这种低位），
-     * 所以从高往低试能更快碰到目标；试错一个通道的代价是连上后等 5 秒握手超时。
+     * 优先顺序：记住的通道 → HiCar 常见控制通道 7/6/5 → 其余从低到高。
+     * 跳过 1～3（HFP 等低位系统服务）和 26（PBAP/MAP 等高位系统服务，实测连上后会被手机立即关闭，
+     * 并且会把安卓 4.x 蓝牙栈拖到 Bluetooth is off）。
      */
     private fun fillChannelQueue(rememberedChannel: Int? = null) {
         channelQueue.clear()
         triedChannels.clear()
-        // 记住的通道号排在最前面（其余照旧从高往低），这样上次成功的那一个第一个被试到。
-        if (rememberedChannel != null && rememberedChannel in CHANNEL_TRY_TO..CHANNEL_TRY_FROM) {
-            channelQueue.addLast(rememberedChannel)
+        val remembered = rememberedChannel?.takeIf {
+            it in CHANNEL_TRY_TO..CHANNEL_TRY_FROM && it !in SKIPPED_CHANNELS
         }
-        for (ch in CHANNEL_TRY_FROM downTo CHANNEL_TRY_TO) {
-            if (ch != rememberedChannel) channelQueue.addLast(ch)
+        if (remembered != null) channelQueue.addLast(remembered)
+        for (ch in PREFERRED_CHANNELS) {
+            if (ch != remembered && ch !in SKIPPED_CHANNELS) channelQueue.addLast(ch)
+        }
+        for (ch in CHANNEL_TRY_TO..CHANNEL_TRY_FROM) {
+            if (ch != remembered && ch !in PREFERRED_CHANNELS && ch !in SKIPPED_CHANNELS) {
+                channelQueue.addLast(ch)
+            }
         }
     }
 
@@ -392,7 +404,11 @@ class WirelessReceiverSession internal constructor(
         ep.state = State.OPEN
         when (ep) {
             control -> {
-                diag(SessionLayer.NEARBY, "车机连上手机的蓝牙控制通道（${if (secureRetried) "加密" else "不加密"}链路），开始握手", out)
+                diag(
+                    SessionLayer.NEARBY,
+                    "车机连上手机的蓝牙控制通道（${if (controlConnectSecure) "加密" else "不加密"}链路），开始握手",
+                    out,
+                )
                 out.add(WirelessEvent.PhoneBluetoothConnected(target.address))
                 val layer = layers.bluetoothNearby(initiator = true)
                 nearby = layer
@@ -496,13 +512,21 @@ class WirelessReceiverSession internal constructor(
             }
             ep === control && reconnect != null && !authSucceeded -> {
                 val what = if (ep.state == State.OPENING) "连不上手机" else "蓝牙控制通道出错"
+                // 蓝牙栈已经被打到 Bluetooth is off：继续扫只会瞬间刷出一串同样错误，直接收尾。
+                if (message.contains("Bluetooth is off", ignoreCase = true)) {
+                    finish(
+                        WirelessEndReason.ReconnectFailed("$what：蓝牙已失能（$message）" + triedChannelsNote()),
+                        nowMillis, out,
+                    )
+                    return@session
+                }
                 // 连都连不上（车机蓝牙栈按 SDP 查到了服务却不建链，报 read ret: -1）时也逐个通道试：
                 // 这类车机上通道号只能靠试，试对了才连得上。
                 if (ep.state == State.OPENING && retryByChannel("$what：$message", out)) return@session
                 // 连上了却出错，多半是撞上了手机系统服务通道（PBAP/MAP/HFP）：同样接着试下一个通道。
                 close(ep, out)
                 if (continueScanningAfterRejected("$what：$message", out)) return@session
-                finish(WirelessEndReason.ReconnectFailed("$what：$message"), nowMillis, out)
+                finish(WirelessEndReason.ReconnectFailed("$what：$message" + triedChannelsNote()), nowMillis, out)
             }
             ep === network -> {
                 val what = if (ep.state == State.OPENING) "建网失败" else "网络出错"
@@ -578,7 +602,8 @@ class WirelessReceiverSession internal constructor(
         return w.requestVideoResume().map { WirelessOutput.Common(it) }
     }
 
-    /** 把车机麦克风采到的声音送给手机，规则同 [ReceiverSession.sendMicAudio]；WiFi 阶段之前返回空列表。 */    fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<WirelessOutput> {
+    /** 把车机麦克风采到的声音送给手机，规则同 [ReceiverSession.sendMicAudio]；WiFi 阶段之前返回空列表。 */
+    fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<WirelessOutput> {
         if (ended) return emptyList()
         val w = wired ?: return emptyList()
         return w.sendMicAudio(data, offset, length, nowMillis).map { WirelessOutput.Common(it) }
@@ -633,7 +658,7 @@ class WirelessReceiverSession internal constructor(
      */
     private fun onHandshakeTimedOut(timeout: BluetoothOutput.HandshakeTimedOut, nowMillis: Long, out: Out) {
         val target = reconnect
-        val link = if (secureRetried) "加密" else "不加密"
+        val link = if (controlConnectSecure) "加密" else "不加密"
         diag(SessionLayer.NEARBY, "蓝牙控制通道握手超时（${link}链路）：${timeout.progress}", out)
         // 顺序：先在不加密链路上按 SDP 试；不成换加密链路再试一次；还成不了就逐个通道直连。
         // 手机连上来的方向（target == null）本来就走手机的加密链路，没有可换的，直接结束。
@@ -716,6 +741,7 @@ class WirelessReceiverSession internal constructor(
     /** 关掉当前的控制通道，用新的链路/通道号重连。 */
     private fun redial(target: ReconnectTarget, channel: Int?, secure: Boolean, out: Out) {
         controlChannel = channel
+        controlConnectSecure = secure
         close(control, out)
         val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
         control = ep
@@ -725,6 +751,10 @@ class WirelessReceiverSession internal constructor(
             ),
         )
     }
+
+    /** 失败原因后面补一句试过哪些通道号（一个都没试过就不补）。 */
+    private fun triedChannelsNote(): String =
+        if (triedChannels.isEmpty()) "" else "，按通道号 ${triedChannels.joinToString("、")} 直连也不行"
 
     /**
      * 蓝牙控制通道上只开认证子通道（业务 19、协议 0）：第一次请求时开 RFCOMM 监听，拿到通道号再回；
@@ -803,6 +833,7 @@ class WirelessReceiverSession internal constructor(
         reconnect = target
         ep.state = State.OPEN
         control = ep
+        controlConnectSecure = false
         diag(SessionLayer.SESSION, "车机拨通了手机，不再等扫码，按车机主动回连继续", out)
         out.add(WirelessEvent.PhoneBluetoothConnected(target.address))
         val layer = layers.bluetoothNearby(initiator = true)
@@ -1206,9 +1237,19 @@ class WirelessReceiverSession internal constructor(
          */
         const val QUICK_DECLINE_MILLIS = 3_000L
 
-        /** 按 SDP 连不通时逐个试的通道号范围（含两端）：从高往低试。RFCOMM 通道号是 1～30。 */
+        /** 按 SDP 连不通时逐个试的通道号范围（含两端）。RFCOMM 通道号是 1～30。 */
         const val CHANNEL_TRY_FROM = 30
         const val CHANNEL_TRY_TO = 1
+
+        /**
+         * 跳过已知会被手机系统服务占用的 RFCOMM 通道：
+         * - 1～3：HFP 通话音频等低位系统服务；
+         * - 26：PBAP/MAP 等高位系统服务，实测连上后手机随即关闭，并会把安卓 4.x 蓝牙栈拖到 Bluetooth is off。
+         */
+        private val SKIPPED_CHANNELS = setOf(1, 2, 3, 26)
+
+        /** HiCar 常见控制通道，优先尝试。 */
+        private val PREFERRED_CHANNELS = listOf(7, 6, 5)
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }
