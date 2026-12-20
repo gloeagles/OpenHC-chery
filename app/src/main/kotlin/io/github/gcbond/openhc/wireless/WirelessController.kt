@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -59,6 +60,7 @@ import io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner
 import io.github.gcbond.openhc.platform.wifi.CarHotspot
 import io.github.gcbond.openhc.platform.wifi.CarHotspotSettings
 import io.github.gcbond.openhc.platform.wifi.MacText
+import io.github.gcbond.openhc.platform.wifi.HotspotStationRules
 import io.github.gcbond.openhc.platform.wifi.WifiDirectGroupOwner
 import io.github.gcbond.openhc.platform.wifi.WifiStatus
 import io.github.gcbond.openhc.settings.AppSettings
@@ -185,7 +187,7 @@ class WirelessController(
     private val networkPrefs = WirelessNetworkPreferences(app)
 
     /** 「退出后恢复车机 WiFi」：连接结束后复查车机 WiFi，安卓 10 起打不开时 [WifiRestorer.needsUser] 给无线页显示提示。 */
-    internal val wifiRestore = WifiRestorer(app, handler, { networkPrefs.restoreWifiOnExit }) { AppLog.i(TAG, it) }
+    internal val wifiRestore = WifiRestorer(app, handler, { networkPrefs.restoreWifiOnExit }) { DiagnosticLog.log(TAG, it) }
 
     // ---------------------------------------------------------------- 以下只在调度线程上访问
 
@@ -227,6 +229,22 @@ class WirelessController(
             )
         } catch (e: RuntimeException) {
             AppLog.w(TAG, "注册不了蓝牙开关的广播：${e.message}")
+        }
+        // 车机 WiFi 开关的状态变化：用于区分 WiFi 是 OpenHC 主动关的（旧接口开热点前），还是系统自己关的。
+        val wifiState = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != WifiManager.WIFI_STATE_CHANGED_ACTION) return
+                val state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+                val previous = intent.getIntExtra(WifiManager.EXTRA_PREVIOUS_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+                DiagnosticLog.log(TAG, "车机 WiFi 状态变化：${wifiStateText(previous)} → ${wifiStateText(state)}")
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                app, wifiState, IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION), ContextCompat.RECEIVER_EXPORTED,
+            )
+        } catch (e: RuntimeException) {
+            DiagnosticLog.log(TAG, "注册不了车机 WiFi 开关的广播：${e.message}")
         }
         // 清单里「手机蓝牙连上」的入口按设置启停（安装后第一次启动、设置在别处被改过时对齐）。
         handler.post { syncBluetoothReceiver() }
@@ -592,7 +610,12 @@ class WirelessController(
                     carHotspot != null -> "车机自带热点（$carHotspot）"
                     directGroup -> "WiFi 直连组"
                     else -> "本地热点"
-                }}",
+                }}，" +
+                "无线设置：直连开关=${wirelessPrefs.wifiDirect}（实际直连=$directGroup），" +
+                "车机自带热点开关=${wirelessPrefs.carHotspot}（配置完整=${carHotspot != null}），" +
+                "退出后恢复车机 WiFi=${networkPrefs.restoreWifiOnExit}，" +
+                "开热点前需先关车机 WiFi=${HotspotStationRules.needsStationOff(Build.VERSION.SDK_INT)}，" +
+                "热点预热=$hotspotStandby",
         )
         DiagnosticLog.log(TAG, "第 ${current.id} 次无线连接的清晰度：${clarity.key}，声明码率 ${VideoClarity.describe(config.display.bitrate)}")
         // 蓝牙的现状一起记下来：开监听失败时（安卓 4.4 上只报「Error: -1」）要靠这几项判断是权限、多用户还是协议栈不支持。
@@ -771,7 +794,7 @@ class WirelessController(
             when {
                 attempt != null -> AppLog.i(TAG, "等界面时已经有连接在进行，不拨了")
                 !uiVisible() -> {
-                    AppLog.i(TAG, "界面没能打开（多半缺悬浮窗权限或被系统拦了），这次不拨：开不了热点")
+                    DiagnosticLog.log(TAG, "界面没能打开（多半缺悬浮窗权限或被系统拦了），这次不拨：开不了热点")
                     setAutoHold(AutoHold.UI_NOT_SHOWN)
                     giveUp()
                 }
@@ -1008,15 +1031,15 @@ class WirelessController(
                 val car = carHotspot
                 if (car != null) {
                     // 车机自带热点是车主开的：不开本地热点，也不排「恢复车机 WiFi」。
-                    CarHotspot(app, car, events) { AppLog.i(TAG, "[$id] 车机热点：$it") }
+                    CarHotspot(app, car, events) { DiagnosticLog.log(TAG, "[$id] 车机热点：$it") }
                 } else {
                     // 收尾已经开始（停止之前排着的认证通过才走到这里）：别把收尾马上要排的复查取消掉。
                     if (!tearingDown) wifiRestore.onHotspotRequested()
-                    LocalHotspotOwner.get(app).create(events) { AppLog.i(TAG, "[$id] 热点：$it") }
+                    LocalHotspotOwner.get(app).create(events) { DiagnosticLog.log(TAG, "[$id] 热点：$it") }
                 }
             },
             // 直连：不开热点、不动车机自己的 WiFi，所以也不排「恢复车机 WiFi」。
-            directFactory = { events -> WifiDirectGroupOwner(app, events) { AppLog.i(TAG, "[$id] 直连：$it") } },
+            directFactory = { events -> WifiDirectGroupOwner(app, events) { DiagnosticLog.log(TAG, "[$id] 直连：$it") } },
             useDirect = directGroup,
             results = results,
             onEvent = { event -> onWirelessEvent(this, event) },
@@ -1412,11 +1435,22 @@ class WirelessController(
             (current.kind != Kind.RECONNECT || current.phoneSeen) &&
             !wirelessPrefs.wiredOnly && !wiredActive()
         if (wanted == hotspotStandby) return
+        DiagnosticLog.log(
+            TAG,
+            "热点预热：${if (hotspotStandby) "开" else "关"} → ${if (wanted) "开" else "关"}（" +
+                "第 ${current?.id ?: "无"} 次连接，类型 ${current?.kind ?: "无"}，直连=${current?.directGroup ?: false}，" +
+                "车机自带热点=${current?.carHotspot != null}，手机已连=${current?.phoneSeen ?: false}，" +
+                "只用数据线=${wirelessPrefs.wiredOnly}，有线在用=${wiredActive()}，当前 ${WifiStatus.read(app)}）",
+        )
+        if (wanted && current?.directGroup == true) {
+            DiagnosticLog.log(TAG, "热点预热：这次选的是 WiFi 直连组，仍按现有逻辑预热本地热点（旧系统开热点前可能先关掉车机 WiFi）")
+        }
         hotspotStandby = wanted
         if (wanted) {
             warmHotspot()
         } else {
             LocalHotspotOwner.existing()?.coolDown()
+            DiagnosticLog.log(TAG, "热点预热：已停止预热，连接收尾后 ${WifiStatus.read(app)}")
             wifiRestore.onConnectionOver(userStopped = lastEndByUser)
         }
     }
@@ -1424,10 +1458,20 @@ class WirelessController(
     /** 申请把热点开好留着；之前排的「恢复车机 WiFi」复查作废（WiFi 马上又会被热点顶掉）。 */
     private fun warmHotspot() {
         wifiRestore.onHotspotRequested()
-        LocalHotspotOwner.get(app).keepWarm { AppLog.i(TAG, "热点：$it") }
+        DiagnosticLog.log(TAG, "热点预热：调用 keepWarm 申请/保留本地热点")
+        LocalHotspotOwner.get(app).keepWarm { DiagnosticLog.log(TAG, "热点：$it") }
     }
 
     private companion object {
+        /** WiFi 开关状态的中文名（系统广播用）。 */
+        fun wifiStateText(state: Int): String = when (state) {
+            WifiManager.WIFI_STATE_DISABLING -> "正在关闭"
+            WifiManager.WIFI_STATE_DISABLED -> "已关闭"
+            WifiManager.WIFI_STATE_ENABLING -> "正在打开"
+            WifiManager.WIFI_STATE_ENABLED -> "已打开"
+            else -> "未知($state)"
+        }
+
         const val CAR_HOTSPOT_MISSING = "无线方式选了「车机自带热点」，但还没在设置里填热点名和密码"
 
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */

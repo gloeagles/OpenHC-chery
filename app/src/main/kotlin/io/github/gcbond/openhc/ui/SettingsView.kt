@@ -874,11 +874,10 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             }
         }
 
-        // 手动填写。
+        // 手动填写 - 这是车机蓝牙地址
         val input = EditText(context).apply {
             hint = context.getString(R.string.settings_bt_manual_label)
-            // setText(savedManual ?: "") // modify
-			setText(DEBUG_DEFAULT_PHONE)
+            setText(savedManual ?: "")  // modify
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             filters = arrayOf(InputFilter.LengthFilter(17))
             setSingleLine(true)
@@ -993,6 +992,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             filters = arrayOf(InputFilter.LengthFilter(17))
             setSingleLine(true)
+            // 调试默认值：避免每次打开「车机主动连接」都要重新输入手机蓝牙地址。
+            setText(DEBUG_DEFAULT_PHONE)
             setTextColor(Palette.Text)
             setHintTextColor(Palette.Muted)
         }

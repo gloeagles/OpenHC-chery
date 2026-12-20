@@ -7,6 +7,8 @@ import android.os.Build
 import java.lang.reflect.Method
 import java.security.SecureRandom
 import java.util.BitSet
+private const val FIXED_SSID = "OpenHC-Car"
+private const val FIXED_PASSPHRASE = "openhc1211"
 
 /**
  * 安卓 8.0 以下（API 16～25）开热点用的旧接口。
@@ -28,11 +30,14 @@ import java.util.BitSet
  * 万一以后的系统把接口拿掉，[enable] 会抛 [UnsupportedOperationException]，由调用方按失败报。
  */
 object LegacyHotspot {
+    /** modify */
     /** 热点名前缀，后面接 4 位数字。 */
-    private const val SSID_PREFIX = "OpenHC-"
+    /** private const val SSID_PREFIX = "OpenHC-" */
+    config.SSID = FIXED_SSID
 
     /** 热点密码长度（WPA2 要求 8 位以上）。 */
-    private const val PASSPHRASE_LENGTH = 8
+    /** private const val PASSPHRASE_LENGTH = 8 */
+    config.preSharedKey = FIXED_PASSPHRASE
 
     /** 只有安卓 8.0 以下才走这里。 */
     fun isLegacy(sdkInt: Int): Boolean = sdkInt < Build.VERSION_CODES.O

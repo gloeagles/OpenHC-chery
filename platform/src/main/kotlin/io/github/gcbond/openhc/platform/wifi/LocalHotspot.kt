@@ -368,7 +368,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             // WiFi 已经关下去了（或者本来就没开）：继续申请，这次不再等。
             if (stationOffAskedAt != null) {
                 stationOffAskedAt = null
-                note("车机 WiFi 已关掉，现在申请热点")
+                note("车机 WiFi 已关掉，现在申请热点；${wifiNow()}")
             }
             return false
         }
@@ -380,7 +380,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             HotspotStationRules.Action.DISABLE_STATION_FIRST -> {
                 stationOffAskedAt = now()
                 stationNote = true
-                note("车机 WiFi 开着，先关掉它再开热点（这个系统 WiFi 开着时热点起不来）")
+                note("车机 WiFi 开着，先关掉它再开热点（SDK ${Build.VERSION.SDK_INT}，这个系统 WiFi 开着时热点起不来）；${wifiNow()}")
                 disableStation()
                 handler.postDelayed(stationOffPoll, HotspotStationRules.STATION_OFF_POLL_MILLIS)
                 return true
@@ -390,7 +390,7 @@ class LocalHotspotOwner private constructor(context: Context) {
                 return true
             }
             HotspotStationRules.Action.GIVE_UP_WAITING -> {
-                note("关车机 WiFi 等了 ${HotspotStationRules.STATION_OFF_WAIT_MILLIS / 1000} 秒还没关下去，直接申请热点")
+                note("关车机 WiFi 等了 ${HotspotStationRules.STATION_OFF_WAIT_MILLIS / 1000} 秒还没关下去，直接申请热点；${wifiNow()}")
                 stationOffAskedAt = null
                 return false
             }
@@ -399,9 +399,11 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     /** 关掉车机自己的 WiFi（终端模式）；关不掉只记日志，后面照旧申请。 */
     private fun disableStation() {
+        note("OpenHC 主动关闭车机 WiFi（旧接口开热点前必须先关，SDK ${Build.VERSION.SDK_INT}）：调用前 ${wifiNow()}")
         try {
             @Suppress("DEPRECATION")
             val ok = wifi?.setWifiEnabled(false) == true
+            note("请求关闭车机 WiFi：setWifiEnabled(false) 返回 $ok；调用后 ${wifiNow()}")
             if (!ok) note("请求关车机 WiFi 没被接受，等一会儿直接申请热点")
         } catch (e: SecurityException) {
             note("没有权限关车机 WiFi（${e.message}），直接申请热点")
@@ -429,8 +431,8 @@ class LocalHotspotOwner private constructor(context: Context) {
         // 关掉的 WiFi 由 WifiRestore 在连接结束后打开（stationWasOnBeforeHotspot 记着）。
         if (requestAfterStationOff()) return
         // 安卓 8.0 以下没有「只供本地通信」的热点，走旧的 setWifiApEnabled（普通个人热点），见 LegacyHotspot。
-        if (LegacyHotspot.isLegacy(Build.VERSION.SDK_INT)) return requestLegacy(manager, stationOn)
-        note("向系统申请本地热点（车机 WiFi ${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）")
+        if (LegacyHotspot.isLegacy(Build.VERSION.SDK_INT)) return requestLegacy(manager)
+        note("向系统申请本地热点（安卓 ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT}；${wifiNow()}）")
         // 看门狗在另一条线程上跑：写到哪个日志在这里先取好，调用返回后它不再记、也不再排下一次。
         val log = currentLog()
         val returned = AtomicBoolean(false)
@@ -456,7 +458,7 @@ class LocalHotspotOwner private constructor(context: Context) {
                 },
                 handler,
             )
-            note("系统收下了申请（调用用时 ${now() - calledAt} 毫秒），等系统回话")
+            note("系统收下了申请（调用用时 ${now() - calledAt} 毫秒），等系统回话；${wifiNow()}")
         } catch (e: SecurityException) {
             rejected("系统不让开热点（${e.message}）：安卓 8～12 要精确位置权限、系统定位开关要打开，安卓 13 起要「附近的 WiFi 设备」权限")
         } catch (e: IllegalStateException) {
@@ -484,11 +486,11 @@ class LocalHotspotOwner private constructor(context: Context) {
      * 轮询到 `WIFI_AP_STATE_ENABLED` 才算开好，`FAILED` 或等太久算失败。
      * 名字、密码由我们自己定，开好后读回来核对一遍。
      */
-    private fun requestLegacy(manager: WifiManager, stationOn: Boolean) {
+    private fun requestLegacy(manager: WifiManager) {
         if (!LegacyHotspot.available()) return rejected("这台车机的系统没有旧的热点接口，开不了热点")
         note(
-            "向系统申请热点（安卓 ${Build.VERSION.RELEASE} 的旧接口，普通个人热点；" +
-                "车机 WiFi ${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）",
+            "向系统申请热点（安卓 ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT} 的旧接口，普通个人热点；" +
+                "${wifiNow()}）",
         )
         val config = try {
             LegacyHotspot.configuration()
@@ -496,6 +498,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             return rejected("拼不出热点配置：${e.javaClass.simpleName}")
         }
         legacyConfig = config
+        note("旧接口热点配置：SSID 形如 OpenHC-xxxx（每次随机生成，口令不显示），WPA2-PSK")
         val accepted = try {
             LegacyHotspot.enable(manager, config, true)
         } catch (e: SecurityException) {
@@ -512,7 +515,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             return rejected("开热点出错：${e.javaClass.simpleName}：${e.message}")
         }
         if (!accepted) return rejected("系统没有收下开热点的请求")
-        note("系统收下了申请，等热点开起来（旧接口没有回调，轮询状态）")
+        note("系统收下了申请，等热点开起来（旧接口没有回调，轮询状态）；${wifiNow()}")
         legacyDeadline = now() + LEGACY_START_WAIT_MS
         legacyPoll()
     }
@@ -524,7 +527,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             WIFI_AP_STATE_ENABLED -> {
                 val read = readLegacyConfiguration(manager)
                 legacyInfo = read
-                note("热点开起来了：加密 ${read.security.label}，${read.hint ?: "读不到频段"}")
+                note("热点开起来了：加密 ${read.security.label}，${read.hint ?: "读不到频段"}；${wifiNow()}")
                 when {
                     LocalHotspotRules.networkName(read.ssid) == null -> return rejected("读不到热点的网络名")
                     read.passphrase.isNullOrEmpty() -> return rejected("热点没有口令，手机按这套连接方式连不上")
@@ -578,7 +581,7 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     /** 系统回话：热点开好了（[held] 是系统给的热点）。 */
     private fun onSystemStarted(held: Any?) {
-        note(if (machine.owner == null && machine.held) "系统回话：热点开好了，留着等手机" else "系统回话：热点开好了")
+        note((if (machine.owner == null && machine.held) "系统回话：热点开好了，留着等手机" else "系统回话：热点开好了") + "；${wifiNow()}")
         if (held == null) {
             lastFailure = "系统回话里没有热点"
             drive { machine.onFailed(now()) }
@@ -593,7 +596,7 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     /** 系统回话：热点被收回了。系统已经收回，手里的这个不用再关，但要留着（见 [retired]）。 */
     private fun onSystemStopped() {
-        note("系统回话：热点被收回了")
+        note("系统回话：热点被收回了；${wifiNow()}")
         reservation?.let { retire(it) }
         reservation = null
         drive { machine.onStopped(now()) }
@@ -601,7 +604,7 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     private fun onSystemFailed(reason: Int) {
         lastFailure = reasonText(reason)
-        note("系统回话：没开成（$lastFailure）")
+        note("系统回话：没开成（$lastFailure）；${wifiNow()}")
         drive { machine.onFailed(now()) }
     }
 
@@ -715,6 +718,9 @@ class LocalHotspotOwner private constructor(context: Context) {
     } catch (e: RuntimeException) {
         false
     }
+
+    /** 车机 WiFi 现状（日志用）：开关状态和当前作为终端连着的频率。 */
+    private fun wifiNow(): String = "车机 WiFi=${if (stationEnabled()) "开" else "关"}（当前连接 ${stationFrequency()} MHz）"
 
     /** 车机作为终端正连着的 WiFi 的频率（日志用），没连为 0。 */
     @Suppress("DEPRECATION")

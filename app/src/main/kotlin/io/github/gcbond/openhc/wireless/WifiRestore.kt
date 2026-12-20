@@ -117,9 +117,17 @@ internal class WifiRestorer(
     fun onConnectionOver(userStopped: Boolean) {
         cancelChecks()
         // 本进程没开过热点就什么都不用做（也不必为此起热点那边的线程）。
-        val hotspots = LocalHotspotOwner.existing() ?: return
-        if (!hotspots.stationWasOnBeforeHotspot) return
+        val hotspots = LocalHotspotOwner.existing()
+        if (hotspots == null) {
+            log("恢复车机 WiFi：本进程没开过本地热点，不用恢复")
+            return
+        }
+        if (!hotspots.stationWasOnBeforeHotspot) {
+            log("恢复车机 WiFi：开热点前车机 WiFi 本来就是关的，不恢复")
+            return
+        }
         if (!settingEnabled()) {
+            log("恢复车机 WiFi：设置未开启，车机 WiFi 关着也不恢复")
             hotspots.clearStationNote()
             return
         }
@@ -169,7 +177,7 @@ internal class WifiRestorer(
             WifiRestoreAction.CHECK_LATER -> Unit
             WifiRestoreAction.ENABLE_WIFI -> {
                 val ok = enableWifi()
-                log("恢复车机 WiFi：车机 WiFi 还关着，请求打开 = $ok")
+                log("恢复车机 WiFi：车机 WiFi 还关着，请求打开 = $ok（调用后 WiFi ${if (wifiEnabled()) "开着" else "关着"}）")
                 if (!ok && lastCheck) showCard()
             }
             WifiRestoreAction.ASK_USER -> {

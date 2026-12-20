@@ -163,10 +163,15 @@ class WifiDirectGroupOwner(
         if (!on) return fail("车机 WiFi 关着，建不了直连组（等了 ${WIFI_ON_WAIT_MS / 1000} 秒也没开）")
         val station = stationFrequency()
         plan = if (legacy) DirectGroupRules.pinnedPlan(station, fiveGhzSupported()) else DirectGroupRules.plan(station)
+        val fiveGNote = if (legacy && Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            "；5G 支持：未知（安卓 5.0 以下读不到，按不支持规划）"
+        } else ""
         log(
-            "开始建直连组：车机 WiFi ${if (station > 0) "连在 $station MHz" else "没连"}，" +
-                "依次试 ${plan.joinToString("、") { it?.let { mhz -> "$mhz" } ?: "由系统定" }}" +
-                if (legacy) "（安卓 6～9：先用系统内部接口指定信道再建组）" else "",
+            "开始建直连组：车机 WiFi=${if (on) "开" else "关"}，" +
+                (if (station > 0) "连在 $station MHz" else "没连") +
+                "，依次试 ${plan.joinToString("、") { it?.let { mhz -> "$mhz" } ?: "由系统定" }}" +
+                (if (legacy) "（安卓 6～9：先用系统内部接口指定信道再建组）" else "") +
+                fiveGNote,
         )
         stage = Stage.CLEARING
         groupInfo { group ->
@@ -376,7 +381,11 @@ class WifiDirectGroupOwner(
         holdCellular()
         val group = DirectGroup(ip, networkName, mac, passphrase, frequency, iface, source, requested, frequencyReadBack = !legacy)
         built = group
-        log("直连组建好了：$group" + if (requested != null && requested != frequency) "；实际频率和申请的不一样" else "")
+        log(
+            "直连组建好了：$group" +
+                (if (requested != null && requested != frequency) "；实际频率和申请的不一样" else "") +
+                "；${wifiNow()}",
+        )
         if (!stopped) events.onReady(group)
         handler.postDelayed(watch, WATCH_MS)
     }
@@ -415,7 +424,7 @@ class WifiDirectGroupOwner(
             PlatformCompat.quitThread(thread)
             return
         }
-        log("拆掉直连组")
+        log("拆掉直连组；${wifiNow()}")
         var finished = false
         // 系统回话和超时谁先到谁收尾，只收一次。
         val finish = Runnable {
@@ -486,7 +495,7 @@ class WifiDirectGroupOwner(
         stage = Stage.ENDED
         handler.removeCallbacks(poll)
         handler.removeCallbacks(watch)
-        log("直连组没建成：$message")
+        log("直连组没建成：$message；${wifiNow()}")
         if (!stopped) events.onFailed(message)
     }
 
@@ -583,6 +592,9 @@ class WifiDirectGroupOwner(
     } catch (e: RuntimeException) {
         false
     }
+
+    /** 车机 WiFi 现状（日志用）：开关状态和当前作为终端连着的频率。 */
+    private fun wifiNow(): String = "车机 WiFi=${if (wifiEnabled()) "开" else "关"}，当前连接 ${stationFrequency()} MHz"
 
     /** 车机作为终端正连着的 WiFi 的频率，没连为 0。 */
     @Suppress("DEPRECATION")

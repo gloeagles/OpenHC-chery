@@ -17,9 +17,15 @@ object WifiStatus {
         /** 系统定位开关；读不到为 null。安卓 8～12 开热点要它打开。 */
         val locationEnabled: Boolean?,
     ) {
-        override fun toString() =
-            "WiFi=${if (wifiEnabled) "开" else "关"}，" +
-                "当前连接 $stationFrequencyMhz MHz，5G=${if (supports5g) "支持" else "不支持"}，定位开关=${locationEnabled ?: "未知"}"
+        override fun toString(): String {
+            val fiveG = when {
+                supports5g -> "支持"
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP -> "未知（安卓 5.0 以下读不到）"
+                else -> "不支持"
+            }
+            return "WiFi=${if (wifiEnabled) "开" else "关"}，" +
+                "当前连接 $stationFrequencyMhz MHz，5G=$fiveG，定位开关=${locationEnabled ?: "未知"}"
+        }
     }
 
     fun read(context: Context): Snapshot {
