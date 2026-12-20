@@ -5,8 +5,9 @@ import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
 import java.lang.reflect.Method
-import java.security.SecureRandom
 import java.util.BitSet
+
+/** 调试用：固定热点名与密码，方便手机提前连好；正式发布可改回随机生成。 */
 private const val FIXED_SSID = "OpenHC-Car"
 private const val FIXED_PASSPHRASE = "openhc1211"
 
@@ -23,22 +24,13 @@ private const val FIXED_PASSPHRASE = "openhc1211"
  * - 安卓 6.0～7.1：`WifiServiceImpl.setWifiApEnabled` 还会调 `ConnectivityManager.enforceTetherChangePermission`，
  *   它要求 `WRITE_SETTINGS` 的 appop（用户在系统设置里授权，`Settings.ACTION_MANAGE_WRITE_SETTINGS`）。
  *
- * 名字、密码由我们自己定（`OpenHC-xxxx` + 8 位随机数字），不用像新接口那样等系统生成再读回来。
+ * 名字、密码由我们自己定（当前固定为 [FIXED_SSID] / [FIXED_PASSPHRASE]），不用像新接口那样等系统生成再读回来。
  * 系统没有「热点开好了」的回调，只能轮询 `getWifiApState()`。
  *
  * 反射读隐藏接口：安卓 9 起才有非公开接口限制，这些车机（≤ 7.1）上不存在这个问题；
  * 万一以后的系统把接口拿掉，[enable] 会抛 [UnsupportedOperationException]，由调用方按失败报。
  */
 object LegacyHotspot {
-    /** modify */
-    /** 热点名前缀，后面接 4 位数字。 */
-    /** private const val SSID_PREFIX = "OpenHC-" */
-    config.SSID = FIXED_SSID
-
-    /** 热点密码长度（WPA2 要求 8 位以上）。 */
-    /** private const val PASSPHRASE_LENGTH = 8 */
-    config.preSharedKey = FIXED_PASSPHRASE
-
     /** 只有安卓 8.0 以下才走这里。 */
     fun isLegacy(sdkInt: Int): Boolean = sdkInt < Build.VERSION_CODES.O
 
@@ -59,10 +51,10 @@ object LegacyHotspot {
      * 所以这里不用反射去设，只读的时候才反射（见 [bandHint]）。
      */
     @Suppress("DEPRECATION")
-    fun configuration(random: SecureRandom = SecureRandom()): WifiConfiguration {
+    fun configuration(): WifiConfiguration {
         val config = WifiConfiguration()
-        config.SSID = SSID_PREFIX + (1000 + random.nextInt(9000))
-        config.preSharedKey = randomPassphrase(random)
+        config.SSID = FIXED_SSID
+        config.preSharedKey = FIXED_PASSPHRASE
         config.allowedKeyManagement = BitSet().apply { set(WifiConfiguration.KeyMgmt.WPA2_PSK) }
         return config
     }
@@ -85,9 +77,6 @@ object LegacyHotspot {
     } catch (e: RuntimeException) {
         null
     }
-
-    private fun randomPassphrase(random: SecureRandom): String =
-        (1..PASSPHRASE_LENGTH).map { DIGITS[random.nextInt(DIGITS.length)] }.joinToString("")
 
     /**
      * 开或关热点。[config] 为 null 表示关掉。返回系统有没有收下这次调用（`false` = 系统说没成功）。
@@ -140,5 +129,4 @@ object LegacyHotspot {
         null
     }
 
-    private const val DIGITS = "0123456789"
 }
