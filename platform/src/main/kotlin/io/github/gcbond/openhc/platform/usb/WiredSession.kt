@@ -246,6 +246,8 @@ class WiredSession(
      */
     private fun resumeOnNcm(device: UsbDevice) {
         log("接管已切成 USB 网卡的手机 ${UsbDescriber.summary(device)}（复用上次的控制端口 ${config.resumePort}）")
+        // 这次插入的 carInfo 已经在上一次会话用掉了：后面不管正常收尾还是出错都按「已用过」处理，自动重连才能继续试。
+        carInfoSent = true
         // 已经在 NCM 状态了，不需要再发 carInfo；直接走 onNcmDevice 那条路。
         onNcmDevice(device)
     }

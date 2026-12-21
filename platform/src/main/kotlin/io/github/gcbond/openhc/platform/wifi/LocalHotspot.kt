@@ -498,7 +498,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             return rejected("拼不出热点配置：${e.javaClass.simpleName}")
         }
         legacyConfig = config
-        note("旧接口热点配置：SSID 形如 OpenHC-xxxx（每次随机生成，口令不显示），WPA2-PSK")
+        note("旧接口热点配置：使用固定 SSID 与固定口令（口令不显示），WPA2-PSK")
         val accepted = try {
             LegacyHotspot.enable(manager, config, true)
         } catch (e: SecurityException) {

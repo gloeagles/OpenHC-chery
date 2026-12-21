@@ -164,6 +164,13 @@ class ConnectionController(context: Context) {
     private var autoRetryPosted = false
     private var lastFinishAt = 0L
 
+    /**
+     * 最近一次有线会话用过的控制端口。会话收尾时清掉持久化的 pendingControlPort（避免下次冷启动误复用），
+     * 但在内存里留一会儿：手机断线后若还停在 USB 网卡状态，自动重连要靠它接管（见 [resumableNcmPort]）。
+     */
+    private var lastWiredPort = 0
+    private var lastWiredPortAt = 0L
+
     /** 发触摸用，主线程读。 */
     @Volatile
     private var inputTarget: Attempt? = null
@@ -422,8 +429,9 @@ class ConnectionController(context: Context) {
         }
         DisplayArea.activeFullScreen = fullScreen
         val clarity = ClarityPreferences(app).clarity
-        // 上次发出去的 carInfo 还没收尾（进程被杀过）：必须复用那个端口，手机是拿它来连的，换端口连不上。
-        val resumePort = settings.pendingControlPort
+        // 上次发出去的 carInfo 还没收尾（进程被杀过），或手机还停在 USB 网卡状态：必须复用那个端口，手机是拿它来连的。
+        val pendingPort = settings.pendingControlPort
+        val resumePort = if (pendingPort > 0) pendingPort else resumableNcmPort()
         val port = if (resumePort > 0) {
             DiagLog.i(TAG, "接管上次没完成的连接：复用控制端口 $resumePort（手机可能已经切成 USB 网卡）")
             resumePort
@@ -677,6 +685,13 @@ class ConnectionController(context: Context) {
 
         @Volatile
         var inputReady = false
+
+        /** 手机是否已经连上控制端口（自动重连接管 USB 网卡时，用它判断要不要限时放弃）。 */
+        @Volatile
+        var phoneConnected = false
+
+        /** 接管 USB 网卡后的等待看门狗是否已经排过。 */
+        var resumeWatchPosted = false
     }
 
     /** 视频回调的转接：解码器要等协商出参数才建，建好前到的帧丢掉（第一帧总在 PLAY 之后）。 */
@@ -838,6 +853,7 @@ class ConnectionController(context: Context) {
         apply(ConnectionSignal.Session(event))
         when (event) {
             is SessionEvent.ControlListening -> startWired(current, event.port)
+            is SessionEvent.PhoneConnected -> current.phoneConnected = true
             is SessionEvent.VideoNegotiated -> {
                 current.touchNegotiated = event.video.touchInput
                 current.keyNegotiated = event.video.keyInput
@@ -890,6 +906,8 @@ class ConnectionController(context: Context) {
         }
         // 先记下端口再发 carInfo：万一本进程在手机切成网卡之后被杀，下次启动靠它接管（见 Attempt.resumePort）。
         settings.pendingControlPort = port
+        lastWiredPort = port
+        lastWiredPortAt = SystemClock.elapsedRealtime()
         val wired = WiredSession(app, wiredConfig, object : WiredSession.Callback {
             override fun onStateChanged(state: WiredState) {
                 post { onWiredState(current, state) }
@@ -922,6 +940,10 @@ class ConnectionController(context: Context) {
         state.toProgress()?.let { apply(ConnectionSignal.Wired(it)) }
         current.waitingForSwitch = state is WiredState.WaitingForPhoneSwitch
         if (current.waitingForSwitch) watchUnplugWhileSwitching(current)
+        if (state is WiredState.Connected && current.autoRetry && current.resumePort > 0 && !current.resumeWatchPosted) {
+            current.resumeWatchPosted = true
+            handler.postDelayed({ failResumedNcmIfIdle(current) }, AUTO_RESUME_WAIT_MS)
+        }
         if (state is WiredState.Ended) {
             current.wiredEnded = true
             current.replugRequired = state.replugRequired
@@ -1097,8 +1119,14 @@ class ConnectionController(context: Context) {
                 else -> "手机已经拔下够久，可以直接再插"
             },
         )
-        // 这次连接彻底结束了：待接管的端口不再有效（手机那边也会自己退回普通状态）。
+        // 这次连接彻底结束了：持久化的待接管端口不再有效（避免下次冷启动误复用），
+        // 但内存里留一会儿，供自动重连接管还没退回普通状态的 USB 网卡手机。
+        val finishedPort = settings.pendingControlPort
         settings.pendingControlPort = 0
+        if (finishedPort > 0 && current.replugRequired) {
+            lastWiredPort = finishedPort
+            lastWiredPortAt = lastFinishAt
+        }
         if (replugPending) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
         if (!keepConnecting) connectionWanted = false
         apply(ConnectionSignal.AttemptFinished(cause, replugPending, keepConnecting))
@@ -1171,18 +1199,43 @@ class ConnectionController(context: Context) {
             if (!connectionWanted || attempt != null || !gate.isArmed) return
             // 手机真被拔走了：交给闸门轮询（连续不在 5 秒后它自己开始新连接），这里不抢。
             if (gate.isOpen(SystemClock.elapsedRealtime())) return
-            if (!normalPhonePresent()) {
-                // 手机不在普通状态（多半正切成 USB 网卡或正被拔走）：这时发 carInfo 手机不会理，等下一档。
+            val normal = normalPhonePresent()
+            val nic = nicPhonePresent()
+            if (!normal && !nic) {
+                // 手机不在普通/网卡状态（多半正被拔走）：发 carInfo 手机不会理，等下一档。
                 DiagLog.i(TAG, "自动重连：手机不在普通状态，下一档再试")
                 autoRetries++
                 scheduleAutoRetry()
                 return
             }
-            autoRetries++
-            DiagLog.i(TAG, "自动重连：再发一次 carInfo（第 $autoRetries 次）")
+            if (!normal) {
+                // 手机还停在 USB 网卡状态：发 carInfo 它不会理，只能用上次 carInfo 里的控制端口接管。
+                val resumePort = resumableNcmPort()
+                if (resumePort <= 0) {
+                    DiagLog.i(TAG, "自动重连：手机在 USB 网卡状态，但没有可复用的控制端口，下一档再试")
+                    autoRetries++
+                    scheduleAutoRetry()
+                    return
+                }
+                autoRetries++
+                DiagLog.i(TAG, "自动重连：手机在 USB 网卡状态，复用控制端口 $resumePort 接管（第 $autoRetries 次）")
+            } else {
+                autoRetries++
+                DiagLog.i(TAG, "自动重连：再发一次 carInfo（第 $autoRetries 次）")
+            }
             gate.disarm()
             beginAttempt(autoRetry = true)
         }
+    }
+
+    /** 自动重连接管了 USB 网卡，但手机迟迟没连回控制端口：结束这次，让下一档重试，别一直占着。 */
+    private fun failResumedNcmIfIdle(current: Attempt) {
+        if (current !== attempt || current.finished || current.tearingDown) return
+        if (current.phoneConnected || current.wiredEnded) return
+        DiagLog.i(TAG, "自动重连：接管 USB 网卡后 ${AUTO_RESUME_WAIT_MS / 1000} 秒手机还没连回来，结束这次连接，留给下一档重试")
+        current.causes.onFailure("接管 USB 网卡后手机没有连回来")
+        apply(ConnectionSignal.StopRequested)
+        teardown(current)
     }
 
     /**
@@ -1192,10 +1245,19 @@ class ConnectionController(context: Context) {
      */
     private fun kickPendingRetry() {
         if (!connectionWanted || attempt != null || !autoRetryPosted) return
-        if (!normalPhonePresent() || nicPhonePresent()) return
-        if (SystemClock.elapsedRealtime() - lastFinishAt < REATTACH_MIN_MS) return
+        val normal = normalPhonePresent()
+        val nic = nicPhonePresent()
+        val ncmResumePort = if (!normal && nic) resumableNcmPort() else 0
+        if (!normal && ncmResumePort <= 0) return
+        // 普通状态要等手机自己的收尾；USB 网卡状态多半是刚才断线重枚举，越早接管越可能赶上手机重连。
+        val minWait = if (normal) REATTACH_MIN_MS else RESUMED_NCM_REATTACH_MIN_MS
+        if (SystemClock.elapsedRealtime() - lastFinishAt < minWait) return
         handler.removeCallbacks(autoRetry)
-        DiagLog.i(TAG, "自动重连：手机重新出现，提前再试一次")
+        if (normal) {
+            DiagLog.i(TAG, "自动重连：手机重新出现，提前再试一次")
+        } else {
+            DiagLog.i(TAG, "自动重连：手机以 USB 网卡状态重新出现，提前用端口 $ncmResumePort 接管")
+        }
         handler.post(autoRetry)
     }
 
@@ -1224,6 +1286,17 @@ class ConnectionController(context: Context) {
         } catch (e: RuntimeException) {
             false
         }
+    }
+
+    /**
+     * 手机当前只有 USB 网卡状态、没有普通状态时，返回最近一次有线会话用过的控制端口供接管。
+     * 过期或没有可用端口时返回 0。
+     */
+    private fun resumableNcmPort(): Int {
+        val port = lastWiredPort
+        if (port <= 0) return 0
+        if (SystemClock.elapsedRealtime() - lastWiredPortAt > RESUME_PORT_TTL_MS) return 0
+        return if (nicPhonePresent() && !normalPhonePresent()) port else 0
     }
 
     /** 车机上插着处于可用状态（普通、USB 调试、USB 网卡）的华为 / 荣耀手机。 */
@@ -1358,6 +1431,15 @@ class ConnectionController(context: Context) {
 
         /** 手机重新出现（USB 接入）时，距上次会话结束不足这么久就先不提前重试，避开手机自己的收尾。 */
         private const val REATTACH_MIN_MS = 3_000L
+
+        /** 手机以 USB 网卡状态重新出现时，不用等手机退回普通状态，稍等一下就可以用原端口接管。 */
+        private const val RESUMED_NCM_REATTACH_MIN_MS = 300L
+
+        /** 自动重连接管 USB 网卡后，等手机重新连上控制端口的上限。 */
+        private const val AUTO_RESUME_WAIT_MS = 6_000L
+
+        /** 会话结束后控制端口在内存里保留这么久，供自动重连接管还停在 USB 网卡状态的手机。 */
+        private const val RESUME_PORT_TTL_MS = 120_000L
 
         /** 自动重试的这次连接等手机切换的上限（正常 1～4 秒就切过来，等满 90 秒只会拖慢下一档）。 */
         private const val AUTO_RETRY_SWITCH_MS = 45_000L
