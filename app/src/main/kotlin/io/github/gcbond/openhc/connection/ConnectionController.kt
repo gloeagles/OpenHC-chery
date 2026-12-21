@@ -1232,7 +1232,9 @@ class ConnectionController(context: Context) {
     private fun failResumedNcmIfIdle(current: Attempt) {
         if (current !== attempt || current.finished || current.tearingDown) return
         if (current.phoneConnected || current.wiredEnded) return
-        DiagLog.i(TAG, "自动重连：接管 USB 网卡后 ${AUTO_RESUME_WAIT_MS / 1000} 秒手机还没连回来，结束这次连接，留给下一档重试")
+        DiagLog.i(TAG, "自动重连：接管 USB 网卡后 ${AUTO_RESUME_WAIT_MS}ms 手机还没连回来，结束这次连接，留给下一档重试")
+        // 这一路网卡没有手机流量，多半 HiCar 服务正在重启：别再反复用这个死端口接管，等手机退回普通状态后重发 carInfo。
+        lastWiredPort = 0
         current.causes.onFailure("接管 USB 网卡后手机没有连回来")
         apply(ConnectionSignal.StopRequested)
         teardown(current)
@@ -1436,7 +1438,7 @@ class ConnectionController(context: Context) {
         private const val RESUMED_NCM_REATTACH_MIN_MS = 300L
 
         /** 自动重连接管 USB 网卡后，等手机重新连上控制端口的上限。 */
-        private const val AUTO_RESUME_WAIT_MS = 6_000L
+        private const val AUTO_RESUME_WAIT_MS = 2_000L
 
         /** 会话结束后控制端口在内存里保留这么久，供自动重连接管还停在 USB 网卡状态的手机。 */
         private const val RESUME_PORT_TTL_MS = 120_000L

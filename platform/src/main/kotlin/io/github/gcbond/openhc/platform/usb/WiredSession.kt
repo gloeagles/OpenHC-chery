@@ -256,7 +256,18 @@ class WiredSession(
         target = device.deviceName
         enterPhase(Phase.PERMISSION_PHONE)
         log("发现手机 ${UsbDescriber.summary(device)} ${device.deviceName}")
-        awaitPermission(device, UsbStage.PHONE, config.timeouts.phonePermissionMs) { sendCarInfo(it) }
+        awaitPermission(device, UsbStage.PHONE, config.timeouts.phonePermissionMs) {
+            // 手机端 HiCar 开「自动连接」时，USB 刚插上立刻发 carInfo，手机往往会很快切网卡（约 0.1 秒）
+            // 但 HiCar 服务还没完全起来，控制握手后马上把 USB 重置掉；等它稳定一下再发，切网卡节奏接近手动点「连接」。
+            val token = phaseToken
+            log("手机已就绪，等 ${CAR_INFO_WARMUP_MS}ms 让手机端 HiCar 服务稳定后再发 carInfo")
+            handler?.postDelayed({
+                if (phaseToken != token || phase != Phase.PERMISSION_PHONE) return@postDelayed
+                val usb = usbManager ?: return@postDelayed
+                if (!isPresent(usb, device)) return@postDelayed backToWaitPhone("发 carInfo 前手机被拔掉")
+                sendCarInfo(device)
+            }, CAR_INFO_WARMUP_MS)
+        }
     }
 
     private fun backToWaitPhone(reason: String) {
@@ -664,6 +675,9 @@ class WiredSession(
         const val GRACE_POLL_MS = 50L
         const val CAR_INFO_ATTEMPTS = 3
         const val CAR_INFO_RETRY_DELAY_MS = 300L
+
+        /** 手机进入普通状态后先等这么久再发 carInfo，避开 HiCar「自动连接」刚启动时的不稳定窗口。 */
+        const val CAR_INFO_WARMUP_MS = 1_800L
         /** 两次弹授权框之间至少隔这么久。系统弹框本身要几百毫秒才出来，太近的重复请求只会叠框。 */
         const val PERMISSION_REQUEST_GAP_MS = 1_500L
 
