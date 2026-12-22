@@ -199,6 +199,20 @@ class WirelessController(
     /** 有线在等插线时来了要拨的手机：先请有线停下，等它停好再拨（[onWiredChanged]）。 */
     private var pendingAfterWired: PendingReconnect? = null
 
+    /** 蓝牙控制通道失败后已经自动重试了几次（成功投屏或用户重新开始时清零）。 */
+    private var bluetoothRetries = 0
+
+    /** 排着的蓝牙失败延时重试任务。 */
+    private var bluetoothRetryPending: Runnable? = null
+
+    /** 蓝牙失败后延时重试时要恢复的连接参数。 */
+    private class BluetoothRetryPlan(
+        val kind: Kind,
+        val reconnect: ReconnectTarget?,
+        val resumeWiredAfter: Boolean,
+        val dial: ReconnectTarget?,
+    )
+
     /** 用户点了停止：空闲说明显示「手机蓝牙重新连上时再自动连」，下次开始连接时清掉。 */
     private var userStopped = false
 
@@ -279,6 +293,7 @@ class WirelessController(
 
     /** 「停止」：按顺序收尾。之后这次蓝牙连接里不再自动拨（手机蓝牙重新连上车机时再拨）。 */
     fun stop() = post {
+        cancelBluetoothRetry()
         val current = attempt
         apply(WirelessSignal.StopRequested)
         if (current == null) {
@@ -313,6 +328,7 @@ class WirelessController(
         if (active == lastWiredActive) return@post
         lastWiredActive = active
         if (active) {
+            cancelBluetoothRetry()
             if (attempt == null) {
                 setAutoHold(AutoHold.WIRED_ACTIVE)
                 releaseForeground()
@@ -341,6 +357,7 @@ class WirelessController(
 
     /** 设置里切了「只用数据线连接」：开 → 手机还没连上的无线（等扫码、在拨）立刻停，之后不做无线；关 → 刷新空闲说明。 */
     fun onWiredOnlyChanged() = post {
+        cancelBluetoothRetry()
         syncBluetoothReceiver()
         if (!wirelessPrefs.wiredOnly) {
             refreshIdleStatus("关掉了只用数据线连接")
@@ -446,6 +463,7 @@ class WirelessController(
 
     /** 前台服务不是自己要退出、却被销毁了：没有保活，停掉连接（自动回连等界面回到前台再试）。 */
     fun onServiceDestroyed() = post {
+        cancelBluetoothRetry()
         if (!wantsForeground) return@post
         AppLog.w(TAG, "前台服务被系统结束，停止无线连接")
         wantsForeground = false
@@ -466,7 +484,12 @@ class WirelessController(
         reconnect: ReconnectTarget? = null,
         resumeWiredAfter: Boolean = false,
         dial: ReconnectTarget? = null,
+        retry: Boolean = false,
     ) {
+        if (!retry) {
+            cancelBluetoothRetry()
+            bluetoothRetries = 0
+        }
         if (attempt != null) return
         userStopped = false
         if (wirelessPrefs.wiredOnly) return blocked(kind, WirelessNotice.WiredOnly, AutoHold.WIRED_ONLY)
@@ -905,6 +928,7 @@ class WirelessController(
     private fun yieldWaiting(why: String): Boolean {
         val current = attempt ?: return false
         if (!isWaiting(current)) return false
+        cancelBluetoothRetry()
         AppLog.i(TAG, "$why，停止第 ${current.id} 次无线连接（${current.kind}，手机还没连上），让给有线")
         current.stopReason = StopReason.YIELD
         current.causes.onUserStop()
@@ -1200,6 +1224,7 @@ class WirelessController(
             // 投屏开始了才算连成功：记下这台手机，之后「自动连接手机」就会拨它。
             is SessionEvent.VideoStarted -> {
                 current.projected = true
+                bluetoothRetries = 0
                 current.phoneAddress?.let { address ->
                     if (wirelessPrefs.rememberPhone(address)) AppLog.i(TAG, "记下连成功的手机（${MacText.mask(address)}），之后会自动连它")
                 }
@@ -1372,7 +1397,66 @@ class WirelessController(
             begin(Kind.MANUAL)
             if (attempt != null) return
         }
+        if (attempt == null && shouldRetryBluetooth(current, reason)) {
+            scheduleBluetoothRetry(current, reason)
+        }
         refreshIdleStatus("上一次连接结束")
+    }
+
+    /** 蓝牙控制通道失败后值不值得延时重试：只处理手机连上过蓝牙又失败、或主动回连没回应的情况，认证失败/用户停止不重试。 */
+    private fun shouldRetryBluetooth(current: Attempt, reason: WirelessEndReason?): Boolean {
+        if (current.stopReason != null || current.projected) return false
+        if (wirelessPrefs.wiredOnly || wiredActive()) return false
+        val adapter = BluetoothStatus.adapter(app) ?: return false
+        if (BluetoothStatus.state(adapter) != BluetoothStatus.State.ON) return false
+        return when (reason) {
+            is WirelessEndReason.Failed -> reason.step == WirelessStep.BLUETOOTH && current.phoneSeen
+            is WirelessEndReason.ReconnectFailed -> {
+                if (reason.needsPairing) return false
+                val detail = reason.detail
+                !detail.contains("没同意") && !detail.contains("当场拒绝") && !detail.contains("蓝牙已失能")
+            }
+            else -> false
+        }
+    }
+
+    /** 蓝牙失败后延时再试一次；最多按 [BLUETOOTH_RETRY_DELAYS_MS] 重试这么多次。 */
+    private fun scheduleBluetoothRetry(current: Attempt, reason: WirelessEndReason?) {
+        if (bluetoothRetries >= BLUETOOTH_RETRY_DELAYS_MS.size) {
+            DiagnosticLog.log(TAG, "蓝牙控制通道失败后已自动重试 ${BLUETOOTH_RETRY_DELAYS_MS.size} 次，不再重试")
+            return
+        }
+        val delay = BLUETOOTH_RETRY_DELAYS_MS[bluetoothRetries]
+        bluetoothRetries++
+        val attemptNo = bluetoothRetries
+        val plan = BluetoothRetryPlan(current.kind, current.reconnect, current.resumeWiredAfter, current.dial)
+        cancelBluetoothRetry()
+        val runnable = Runnable {
+            bluetoothRetryPending = null
+            if (attempt != null) return@Runnable
+            if (wirelessPrefs.wiredOnly || wiredActive()) return@Runnable
+            val adapter = BluetoothStatus.adapter(app)
+            if (adapter == null || BluetoothStatus.state(adapter) != BluetoothStatus.State.ON) {
+                DiagnosticLog.log(TAG, "蓝牙失败后自动重试取消：车机蓝牙当前不可用")
+                return@Runnable
+            }
+            DiagnosticLog.log(TAG, "蓝牙失败后自动重试（第 $attemptNo 次）：${plan.kind}，原因：$reason")
+            begin(
+                kind = plan.kind,
+                reconnect = plan.reconnect,
+                resumeWiredAfter = plan.resumeWiredAfter,
+                dial = plan.dial,
+                retry = true,
+            )
+        }
+        bluetoothRetryPending = runnable
+        handler.postDelayed(runnable, delay)
+        DiagnosticLog.log(TAG, "蓝牙控制通道失败（${reason ?: "未知"}），${delay}ms 后自动重试（第 $attemptNo 次，最多 ${BLUETOOTH_RETRY_DELAYS_MS.size} 次）")
+    }
+
+    private fun cancelBluetoothRetry() {
+        bluetoothRetryPending?.let { handler.removeCallbacks(it) }
+        bluetoothRetryPending = null
     }
 
     // ---------------------------------------------------------------- 前台服务
@@ -1476,6 +1560,9 @@ class WirelessController(
 
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */
         const val RECONNECT_COOLDOWN_MS = 60_000L
+
+        /** 蓝牙控制通道失败后的自动重试延迟（最多重试这么多次）：给手机端 HiCar 蓝牙服务一点启动时间。 */
+        val BLUETOOTH_RETRY_DELAYS_MS = longArrayOf(1_800L, 3_500L)
 
         /** 车机主动回连时界面不在前台：带到前台后等这么久再拨（界面一般 1 秒内出来；出不来也照拨）。 */
         const val SURFACE_WAIT_MS = 1_500L
